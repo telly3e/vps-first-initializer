@@ -49,12 +49,12 @@ curl -fsSL https://raw.githubusercontent.com/telly3e/vps-first-initializer/main/
 | `--no-swap` |  | 不创建 Swap |
 | `--no-ufw` |  | 不安装或配置 UFW |
 | `--no-sshguard` |  | 不安装或启用 SSHGuard |
-| `--install-caddy` |  | 安装 Caddy 和 Cloudflare DNS 插件 |
+| `--install-caddy` |  | 安装 Caddy、Cloudflare DNS 插件，并部署每日自动同步 CDN 回源 IP 脚本 |
 | `--no-caddy` |  | 不安装 Caddy |
-| `--cdn-ip-file FILE` | `--cdn-ip-file /root/cdn-ip.txt` | Caddy 使用本地 CDN IP/CIDR 列表 |
-| `--cdn-ip-url URL` | `--cdn-ip-url https://example.com/cdn-ips.txt` | Caddy 下载远程 CDN IP/CIDR 列表 |
 | `--yes` |  | 非交互执行 |
 
-`--pubkey-url`、`--pubkey` 和 `--github-user` 选择一种公钥来源即可。`--cdn-ip-file` 和 `--cdn-ip-url` 也只能二选一；列表按每行一个 IP 或 CIDR 填写，使用 Caddy 时才需要设置。
+`--pubkey-url`、`--pubkey` 和 `--github-user` 选择一种公钥来源即可。
 
-如果使用 `--install-caddy` 但不指定 CDN 列表，脚本会自动获取 Dooki 和 Cloudflare 官方网段。
+使用 `--install-caddy` 时，脚本会自动部署 `/opt/cdn-ip-sync/sync-cdn-ips.sh`（纯 Bash，无额外依赖）与每日定时任务（systemd `sync-cdn-ips.timer` 或 cron/periodic），自动拉取 Cloudflare 官方 IPv4/IPv6 与 DookiNet 回源 IP（`https://dooki.cloud/edge-nodes.php`），同步更新：
+- `/etc/caddy/trusted_proxies.caddy`（在 `Caddyfile` 全局 `servers` 块中通过 `import /etc/caddy/trusted_proxies.caddy` 引入）
+- UFW 中带 `# allow caddy cdn http` / `# allow caddy cdn https` 注释的 `80/443` 放行规则（增量更新，不影响其他端口规则）

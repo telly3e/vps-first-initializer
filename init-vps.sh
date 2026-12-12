@@ -31,14 +31,11 @@ ENABLE_UFW="yes"
 ENABLE_SSHGUARD="yes"
 INSTALL_CADDY="ask"
 ASSUME_YES="no"
-CDN_IP_FILE=""
-CDN_IP_URL="${VPS_INIT_CDN_IP_URL:-}"
-CDN_IP_SOURCE_MODE="auto"
-[[ -n "$CDN_IP_URL" ]] && CDN_IP_SOURCE_MODE="url"
 DOOKI_EDGE_URL="${VPS_INIT_DOOKI_EDGE_URL:-$DEFAULT_DOOKI_EDGE_URL}"
 CLOUDFLARE_IPV4_URL="${VPS_INIT_CLOUDFLARE_IPV4_URL:-https://www.cloudflare.com/ips-v4}"
 CLOUDFLARE_IPV6_URL="${VPS_INIT_CLOUDFLARE_IPV6_URL:-https://www.cloudflare.com/ips-v6}"
-CLOUDFLARE_IP_FILE=""
+CDN_SYNC_DIR="/opt/cdn-ip-sync"
+CDN_SYNC_SCRIPT="${CDN_SYNC_DIR}/sync-cdn-ips.sh"
 
 OS_FAMILY=""
 INIT_SYSTEM=""
@@ -138,10 +135,8 @@ Options:
   --no-swap                Skip swap setup
   --no-ufw                 Skip UFW installation and configuration
   --no-sshguard            Skip SSHGuard installation and service enablement
-  --install-caddy          Install Caddy and github.com/caddy-dns/cloudflare
+  --install-caddy          Install Caddy, Cloudflare DNS plugin, and daily CDN IP sync
   --no-caddy               Skip Caddy without prompt
-  --cdn-ip-file FILE       Use this CDN IP list instead of the automatic Dooki/Cloudflare sources
-  --cdn-ip-url URL         Download and use this CDN IP list instead of the automatic sources
   --yes                    Non-interactive mode; answers yes to safe prompts
   -h, --help               Show this help
 
@@ -151,7 +146,6 @@ Examples:
   apk add --no-cache bash curl && bash init-vps.sh --yes --no-caddy
   bash init-vps.sh --yes --install-caddy
   bash init-vps.sh --github-user telly3e --ssh-port 22222 --no-caddy
-  bash init-vps.sh --install-caddy --cdn-ip-url https://example.com/my-cdn-ips.txt
 EOF
 }
 
@@ -205,18 +199,6 @@ while [[ $# -gt 0 ]]; do
       INSTALL_CADDY="no"
       shift
       ;;
-    --cdn-ip-file)
-      [[ "$CDN_IP_SOURCE_MODE" != "url" ]] || die "Use either --cdn-ip-file or --cdn-ip-url, not both."
-      CDN_IP_SOURCE_MODE="file"
-      CDN_IP_FILE="${2:?missing CDN IP file}"
-      shift 2
-      ;;
-    --cdn-ip-url)
-      [[ "$CDN_IP_SOURCE_MODE" != "file" ]] || die "Use either --cdn-ip-file or --cdn-ip-url, not both."
-      CDN_IP_SOURCE_MODE="url"
-      CDN_IP_URL="${2:?missing CDN IP URL}"
-      shift 2
-      ;;
     --yes)
       ASSUME_YES="yes"
       shift
@@ -247,18 +229,10 @@ validate_inputs() {
 }
 
 confirm_plan() {
-  local cdn_source_summary
-  case "$CDN_IP_SOURCE_MODE" in
-    auto)
-      cdn_source_summary="${DOOKI_EDGE_URL} + Cloudflare official IPv4/IPv6 ranges"
-      ;;
-    file)
-      cdn_source_summary="file: ${CDN_IP_FILE}"
-      ;;
-    url)
-      cdn_source_summary="URL: ${CDN_IP_URL}"
-      ;;
-  esac
+  local cdn_sync_summary="disabled"
+  if [[ "$INSTALL_CADDY" == "yes" ]]; then
+    cdn_sync_summary="${CDN_SYNC_SCRIPT} (${DOOKI_EDGE_URL} + Cloudflare IPv4/IPv6)"
+  fi
 
   cat <<EOF
 
@@ -275,7 +249,7 @@ This script will initialize the VPS with:
   UFW                   : ${ENABLE_UFW}
   SSHGuard              : ${ENABLE_SSHGUARD}
   Caddy                 : ${INSTALL_CADDY}
-  Caddy CDN IP sources  : ${cdn_source_summary}
+  CDN IP auto-sync      : ${cdn_sync_summary}
 
 EOF
 
@@ -688,167 +662,350 @@ install_caddy_cloudflare() {
   systemctl restart caddy
 }
 
-download_cdn_ip_source() {
-  local url="$1"
-  local target
-
-  target="$(mktemp)"
-  if curl --http2 -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
-    "$url" -o "$target" && [[ -s "$target" ]]; then
-    printf '%s\n' "$target"
-    return 0
-  fi
-
-  rm -f "$target"
-  return 1
-}
-
-valid_cdn_source() {
-  local source="$1"
-  [[ "$source" =~ ^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$ ]]
-}
-
-validate_cdn_ip_file() {
-  local file="$1"
-  local raw source count=0
-
-  [[ -s "$file" ]] || return 1
-
-  while IFS= read -r raw || [[ -n "$raw" ]]; do
-    raw="${raw%$'\r'}"
-    raw="${raw%%#*}"
-    read -r source _ <<< "$raw"
-    [[ -n "${source:-}" ]] || continue
-
-    valid_cdn_source "$source" || return 1
-    count=$((count + 1))
-  done < "$file"
-
-  [[ "$count" -gt 0 ]]
-}
-
-fetch_cloudflare_ip_ranges() {
-  local ipv4_file ipv6_file
-
-  ipv4_file="$(mktemp)"
-  ipv6_file="$(mktemp)"
-
-  if ! curl --http2 -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
-    "$CLOUDFLARE_IPV4_URL" -o "$ipv4_file" || \
-    ! curl --http2 -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
-    "$CLOUDFLARE_IPV6_URL" -o "$ipv6_file"; then
-    rm -f "$ipv4_file" "$ipv6_file"
-    return 1
-  fi
-
-  if ! validate_cdn_ip_file "$ipv4_file" || ! validate_cdn_ip_file "$ipv6_file"; then
-    rm -f "$ipv4_file" "$ipv6_file"
-    return 1
-  fi
-
-  CLOUDFLARE_IP_FILE="$(mktemp)"
-  {
-    printf '%s\n' '# Cloudflare IPv4 (official)' '# Source: https://www.cloudflare.com/ips-v4'
-    cat "$ipv4_file"
-    printf '%s\n' '' '# Cloudflare IPv6 (official)' '# Source: https://www.cloudflare.com/ips-v6'
-    cat "$ipv6_file"
-  } > "$CLOUDFLARE_IP_FILE"
-
-  rm -f "$ipv4_file" "$ipv6_file"
-}
-
-apply_caddy_cdn_ufw_rules() {
+install_cdn_ip_sync() {
   [[ "$INSTALL_CADDY" == "yes" ]] || return 0
+  log "Deploying CDN IP auto-sync script to ${CDN_SYNC_SCRIPT}"
 
-  local source_file rules_file source_summary
-  local raw source count=0
-  local -a source_files=()
-  local -a temp_files=()
+  install -d -m 0755 "$CDN_SYNC_DIR"
+  cat > "$CDN_SYNC_SCRIPT" <<EOF
+#!/usr/bin/env bash
+# Sync Cloudflare and DookiNet CDN origin IPs to Caddy trusted_proxies and UFW.
+set -Eeuo pipefail
 
-  case "$CDN_IP_SOURCE_MODE" in
-    file)
-      if [[ ! -f "$CDN_IP_FILE" ]]; then
-        warn "Configured CDN IP list was not found: ${CDN_IP_FILE}. UFW will not open 80/443."
-        return 0
-      fi
-      source_files+=("$CDN_IP_FILE")
-      source_summary="file: ${CDN_IP_FILE}"
-      ;;
-    url)
-      if ! source_file="$(download_cdn_ip_source "$CDN_IP_URL")"; then
-        warn "Could not download the configured CDN IP list with HTTP/2 (unsupported, request failed, or empty response): ${CDN_IP_URL}. Its IPs will not be added; UFW will not open 80/443."
-        return 0
-      fi
-      source_files+=("$source_file")
-      temp_files+=("$source_file")
-      source_summary="URL: ${CDN_IP_URL}"
-      ;;
-    auto)
-      if source_file="$(download_cdn_ip_source "$DOOKI_EDGE_URL")"; then
-        source_files+=("$source_file")
-        temp_files+=("$source_file")
-      else
-        warn "Could not download Dooki edge node list with HTTP/2 (unsupported, request failed, or empty response): ${DOOKI_EDGE_URL}. Its IPs will not be added."
-      fi
+CLOUDFLARE_IPV4_URL="${CLOUDFLARE_IPV4_URL}"
+CLOUDFLARE_IPV6_URL="${CLOUDFLARE_IPV6_URL}"
+DOOKI_EDGE_URL="${DOOKI_EDGE_URL}"
+EOF
+  cat >> "$CDN_SYNC_SCRIPT" <<'EOF'
 
-      if fetch_cloudflare_ip_ranges; then
-        source_files+=("$CLOUDFLARE_IP_FILE")
-        temp_files+=("$CLOUDFLARE_IP_FILE")
-      else
-        warn "Could not download Cloudflare's official IP ranges with HTTP/2 (unsupported, request failed, or empty response). Those IP ranges will not be added."
-      fi
-      source_summary="${DOOKI_EDGE_URL} + Cloudflare official IPv4/IPv6 ranges"
-      ;;
-  esac
+CADDY_TRUSTED_FILE="/etc/caddy/trusted_proxies.caddy"
+CADDYFILE="/etc/caddy/Caddyfile"
+SECRETS_ENV="/etc/caddy/secrets.env"
 
-  rules_file="$(mktemp)"
-  {
-    for source_file in "${source_files[@]}"; do
-      cat "$source_file"
-    done
-  } | awk '
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+die() {
+  printf '[error] %s\n' "$*" >&2
+  exit 1
+}
+
+normalize_cidr() {
+  local raw="$1"
+  raw="$(printf '%s' "$raw" | tr 'A-F' 'a-f')"
+  if [[ "$raw" == *:* ]]; then
+    printf '%s\n' "${raw%/128}"
+  else
+    printf '%s\n' "${raw%/32}"
+  fi
+}
+
+fetch_and_validate() {
+  local name="$1"
+  local url="$2"
+  local min_count="$3"
+  local out_file="$4"
+  local raw_file="${TMP_DIR}/${name}.raw"
+  local count
+
+  curl -fsSL --retry 3 --connect-timeout 10 --max-time 20 \
+    -A "cdn-ip-sync/1.0" "$url" -o "$raw_file" \
+    || die "${name}: failed to fetch ${url}"
+
+  awk '
+    function valid_ipv4(ip,    a, n, i) {
+      n = split(ip, a, ".")
+      if (n != 4) return 0
+      for (i = 1; i <= 4; i++) {
+        if (a[i] !~ /^[0-9]+$/ || a[i] + 0 < 0 || a[i] + 0 > 255) return 0
+      }
+      return 1
+    }
+    function valid_cidr(s,    parts, addr, pfx) {
+      if (index(s, "/") > 0) {
+        if (split(s, parts, "/") != 2) return 0
+        addr = parts[1]
+        pfx = parts[2]
+        if (pfx !~ /^[0-9]+$/) return 0
+      } else {
+        addr = s
+        pfx = ""
+      }
+      if (index(addr, ":") > 0) {
+        if (addr !~ /^[0-9a-fA-F:]+$/) return 0
+        if (pfx != "" && (pfx + 0 < 0 || pfx + 0 > 128)) return 0
+        return 1
+      }
+      if (!valid_ipv4(addr)) return 0
+      if (pfx != "" && (pfx + 0 < 0 || pfx + 0 > 32)) return 0
+      return 1
+    }
     {
       sub(/\r$/, "", $0)
-      if ($1 == "" || $1 ~ /^#/) next
-      if (!seen[$1]++) print $1
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0)
+      if ($0 == "" || $0 ~ /^#/) next
+      if (!valid_cidr($0)) {
+        printf "[error] %s: invalid IP/CIDR: %s\n", name, $0 > "/dev/stderr"
+        exit 2
+      }
+      print tolower($0)
     }
-  ' > "$rules_file"
+  ' name="$name" "$raw_file" > "$out_file" || die "${name}: validation failed for ${url}"
 
-  if [[ ! -s "$rules_file" ]]; then
-    warn "Caddy is installed, but no CDN IP ranges were available. UFW will not open 80/443."
-    warn "Provide --cdn-ip-file FILE or --cdn-ip-url URL, or retry the automatic Dooki/Cloudflare sources."
-    rm -f "$rules_file"
-    for source_file in "${temp_files[@]}"; do
-      rm -f "$source_file"
-    done
+  count="$(wc -l < "$out_file" | tr -d '[:space:]')"
+  if (( count < min_count )); then
+    die "${name}: expected at least ${min_count} entries, got ${count}"
+  fi
+  printf '[fetch] %s: %s entries\n' "$name" "$count"
+}
+
+reload_caddy() {
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    systemctl reload caddy
+  elif command -v rc-service >/dev/null 2>&1; then
+    rc-service caddy reload
+  elif command -v caddy >/dev/null 2>&1; then
+    caddy reload --config "$CADDYFILE"
+  fi
+}
+
+sync_caddy() {
+  local merged_file="$1"
+  local validate_and_reload="$2"
+  local entries desired_file backup_file count
+  local -a validate_cmd
+
+  entries="$(awk '{
+    if (index($0, ":") > 0) {
+      print $0
+    } else if (index($0, "/") > 0) {
+      print $0
+    } else {
+      print $0 "/32"
+    }
+  }' "$merged_file" | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+
+  desired_file="${TMP_DIR}/trusted_proxies.caddy"
+  {
+    printf '%s\n' '# Managed automatically by /opt/cdn-ip-sync/sync-cdn-ips.sh'
+    printf 'trusted_proxies static %s\n' "$entries"
+  } > "$desired_file"
+
+  mkdir -p "$(dirname "$CADDY_TRUSTED_FILE")"
+  if [[ -f "$CADDY_TRUSTED_FILE" ]] && cmp -s "$desired_file" "$CADDY_TRUSTED_FILE"; then
+    printf '[caddy] trusted_proxies.caddy unchanged\n'
     return 0
   fi
 
-  log "Applying Caddy CDN UFW rules from ${source_summary}"
-  while IFS= read -r raw || [[ -n "$raw" ]]; do
-    raw="${raw%$'\r'}"
-    raw="${raw%%#*}"
-    read -r source _ <<< "$raw"
-    [[ -n "${source:-}" ]] || continue
+  backup_file="${CADDY_TRUSTED_FILE}.bak"
+  if [[ -f "$CADDY_TRUSTED_FILE" ]]; then
+    cp -a "$CADDY_TRUSTED_FILE" "$backup_file"
+  fi
 
-    if ! valid_cdn_source "$source"; then
-      warn "Skipping invalid CDN source entry: ${source}"
-      continue
+  chmod 0644 "$desired_file"
+  mv "$desired_file" "$CADDY_TRUSTED_FILE"
+  count="$(wc -l < "$merged_file" | tr -d '[:space:]')"
+  printf '[caddy] updated %s with %s entries\n' "$CADDY_TRUSTED_FILE" "$count"
+
+  if [[ "$validate_and_reload" != "yes" || ! -f "$CADDYFILE" ]] || ! command -v caddy >/dev/null 2>&1; then
+    return 0
+  fi
+
+  validate_cmd=(caddy validate --config "$CADDYFILE")
+  if [[ -f "$SECRETS_ENV" ]]; then
+    validate_cmd+=(--envfile "$SECRETS_ENV")
+  fi
+
+  if ! "${validate_cmd[@]}" >/dev/null 2>&1; then
+    printf '[caddy] validation failed, restoring backup\n' >&2
+    if [[ -f "$backup_file" ]]; then
+      mv "$backup_file" "$CADDY_TRUSTED_FILE"
     fi
+    die "caddy validate failed"
+  fi
 
-    if ufw allow from "$source" to any port 80 proto tcp comment 'allow caddy cdn http' &&
-      ufw allow from "$source" to any port 443 proto tcp comment 'allow caddy cdn https'; then
-      count=$((count + 1))
-    else
-      warn "Failed to apply UFW rules for CDN source: ${source}"
-    fi
-  done < "$rules_file"
+  reload_caddy
+  printf '[caddy] reloaded successfully\n'
+}
 
-  [[ "$count" -gt 0 ]] || warn "No valid CDN source entries found in the merged CDN list."
-  rm -f "$rules_file"
-  for source_file in "${temp_files[@]}"; do
-    rm -f "$source_file"
-  done
+parse_ufw_cdn_rules() {
+  ufw status numbered | awk '
+    function norm(s) {
+      s = tolower(s)
+      if (index(s, ":") > 0) {
+        sub(/\/128$/, "", s)
+      } else {
+        sub(/\/32$/, "", s)
+      }
+      return s
+    }
+    /^[[:space:]]*\[[[:space:]]*[0-9]+\]/ {
+      line = $0
+      sub(/^[[:space:]]*\[[[:space:]]*/, "", line)
+      num = line
+      sub(/\].*$/, "", num)
+      rest = line
+      sub(/^[0-9]+\][[:space:]]*/, "", rest)
+
+      idx = index(rest, "#")
+      if (idx == 0) next
+      comment = substr(rest, idx + 1)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", comment)
+      if (comment != "allow caddy cdn http" && comment != "allow caddy cdn https") next
+
+      body = substr(rest, 1, idx - 1)
+      gsub(/[[:space:]]+/, " ", body)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", body)
+      n = split(body, f, " ")
+      port = f[1]
+      if (port != "80/tcp" && port != "443/tcp") next
+
+      src = ""
+      for (i = 2; i <= n; i++) {
+        if (f[i] == "ALLOW" && f[i+1] == "IN" && (i + 2) <= n) {
+          src = f[i+2]
+          break
+        }
+      }
+      if (src == "") next
+      printf "%s\t%s\t%s\t%s\n", num, port, norm(src), comment
+    }
+  '
+}
+
+sync_ufw() {
+  local merged_file="$1"
+  local existing_file="${TMP_DIR}/ufw_existing.tsv"
+  local desired_norm_file="${TMP_DIR}/desired_norm.txt"
+  local delete_nums_file="${TMP_DIR}/ufw_delete.txt"
+  local added=0 deleted=0 addr port comment port_num num
+
+  if ! command -v ufw >/dev/null 2>&1; then
+    printf '[ufw] ufw not installed; skipping\n'
+    return 0
+  fi
+
+  if ! ufw status 2>/dev/null | grep -qi 'Status: active'; then
+    printf '[ufw] ufw is not active; skipping\n'
+    return 0
+  fi
+
+  while IFS= read -r addr; do
+    [[ -n "$addr" ]] || continue
+    normalize_cidr "$addr"
+  done < "$merged_file" | sort -u > "$desired_norm_file"
+
+  parse_ufw_cdn_rules > "$existing_file"
+
+  # 1. Add missing IPs first (zero downtime)
+  while IFS= read -r addr; do
+    [[ -n "$addr" ]] || continue
+    for pair in "80/tcp:allow caddy cdn http" "443/tcp:allow caddy cdn https"; do
+      port="${pair%%:*}"
+      comment="${pair#*:}"
+      if ! awk -F'\t' -v p="$port" -v a="$addr" -v c="$comment" \
+        '$2 == p && $3 == a && $4 == c { found = 1; exit } END { exit !found }' "$existing_file"; then
+        port_num="${port%/tcp}"
+        ufw allow proto tcp from "$addr" to any port "$port_num" comment "$comment" >/dev/null
+        added=$((added + 1))
+      fi
+    done
+  done < "$desired_norm_file"
+
+  # 2. Delete obsolete CDN rules in reverse order (only matching our comments)
+  parse_ufw_cdn_rules | awk -F'\t' '
+    NR == FNR { desired[$0] = 1; next }
+    !($3 in desired) { print $1 }
+  ' "$desired_norm_file" - | sort -rn > "$delete_nums_file"
+
+  while IFS= read -r num; do
+    [[ -n "$num" ]] || continue
+    ufw --force delete "$num" >/dev/null
+    deleted=$((deleted + 1))
+  done < "$delete_nums_file"
+
+  printf '[ufw] sync complete: added=%s, deleted=%s\n' "$added" "$deleted"
+}
+
+main() {
+  if [[ "$(id -u)" -ne 0 ]]; then
+    die "This script must be run as root."
+  fi
+
+  local caddy_only_init="no"
+  if [[ "${1:-}" == "--init-caddy-file-only" ]]; then
+    caddy_only_init="yes"
+  fi
+
+  local cf4_file="${TMP_DIR}/cf4.txt"
+  local cf6_file="${TMP_DIR}/cf6.txt"
+  local dooki_file="${TMP_DIR}/dooki.txt"
+  local merged_file="${TMP_DIR}/merged.txt"
+
+  fetch_and_validate "cloudflare_v4" "$CLOUDFLARE_IPV4_URL" 5 "$cf4_file"
+  fetch_and_validate "cloudflare_v6" "$CLOUDFLARE_IPV6_URL" 3 "$cf6_file"
+  fetch_and_validate "dooki" "$DOOKI_EDGE_URL" 5 "$dooki_file"
+
+  cat "$cf4_file" "$cf6_file" "$dooki_file" | sort -u > "$merged_file"
+
+  if [[ "$caddy_only_init" == "yes" ]]; then
+    sync_caddy "$merged_file" "no"
+    return 0
+  fi
+
+  sync_caddy "$merged_file" "yes"
+  sync_ufw "$merged_file"
+}
+
+main "$@"
+EOF
+  chmod 0755 "$CDN_SYNC_SCRIPT"
+
+  if [[ "$INIT_SYSTEM" == "systemd" ]]; then
+    cat > /etc/systemd/system/sync-cdn-ips.service <<EOF
+[Unit]
+Description=Sync Cloudflare and DookiNet CDN IPs to Caddy and UFW
+After=network-online.target caddy.service ufw.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${CDN_SYNC_SCRIPT}
+EOF
+    cat > /etc/systemd/system/sync-cdn-ips.timer <<'EOF'
+[Unit]
+Description=Daily sync of Cloudflare and DookiNet CDN IPs to Caddy and UFW
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now sync-cdn-ips.timer
+  elif [[ -d /etc/periodic/daily ]]; then
+    cat > /etc/periodic/daily/sync-cdn-ips <<EOF
+#!/bin/sh
+exec ${CDN_SYNC_SCRIPT}
+EOF
+    chmod 0755 /etc/periodic/daily/sync-cdn-ips
+  elif [[ -d /etc/cron.daily ]]; then
+    cat > /etc/cron.daily/sync-cdn-ips <<EOF
+#!/bin/sh
+exec ${CDN_SYNC_SCRIPT}
+EOF
+    chmod 0755 /etc/cron.daily/sync-cdn-ips
+  else
+    warn "No supported daily scheduler found; run ${CDN_SYNC_SCRIPT} manually or configure cron."
+  fi
+
+  log "Running initial CDN IP sync"
+  if ! "$CDN_SYNC_SCRIPT"; then
+    warn "Initial CDN IP sync failed; retry manually with: ${CDN_SYNC_SCRIPT}"
+  fi
 }
 
 configure_ufw() {
@@ -860,8 +1017,6 @@ configure_ufw() {
   ufw default deny incoming
   ufw default allow outgoing
   ufw allow "${SSH_PORT}/tcp" comment 'allow ssh'
-
-  apply_caddy_cdn_ufw_rules
 
   ufw --force enable
   if [[ "$INIT_SYSTEM" == "openrc" ]]; then
@@ -908,8 +1063,16 @@ Files changed:
   UFW           : ${ENABLE_UFW}
   SSHGuard      : ${ENABLE_SSHGUARD}
   Backups       : ${BACKUP_DIR}
-
 EOF
+
+  if [[ "$INSTALL_CADDY" == "yes" ]]; then
+    cat <<EOF
+  CDN IP sync   : ${CDN_SYNC_SCRIPT}
+  Caddy proxies : /etc/caddy/trusted_proxies.caddy (use 'import /etc/caddy/trusted_proxies.caddy' in Caddyfile)
+EOF
+  fi
+
+  printf '\n'
 }
 
 main() {
@@ -927,6 +1090,7 @@ main() {
   install_caddy_cloudflare
   harden_ssh
   configure_ufw
+  install_cdn_ip_sync
   enable_sshguard
   show_final_notes
 }
